@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NEON WIRE — ride the light</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #0a0618; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "Segoe UI", system-ui, sans-serif; }
+  #wrap { position: relative; width: 720px; height: 960px; }
+  canvas { display: block; width: 720px; height: 960px; background: #0a0618; border-radius: 18px;
+           box-shadow: 0 0 60px rgba(0, 229, 255, .25), 0 0 120px rgba(255, 0, 128, .12); }
+  #hint { position: absolute; left: 0; right: 0; bottom: -42px; text-align: center;
+          color: #8f86b8; font-size: 15px; letter-spacing: .04em; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="720" height="960"></canvas>
+  <div id="hint">← → steer &nbsp;·&nbsp; stay on the wire &nbsp;·&nbsp; reach the portal</div>
+</div>
+<script>
+'use strict';
+/* NEON WIRE — built from ONE prompt:
+   "Build a tiny 2D game in one HTML file: a glowing ring rides up a twisting
+   neon wire, hold the arrow keys to steer it and stay on the wire, reach the
+   portal at the top before the 60-second timer runs out, 3 lives, neon cyan
+   and magenta on dark, HUD showing height climbed, timer and score, with a
+   title screen and win/lose screens."
+   Deterministic by construction: the wire is a pure function of height (no RNG
+   in gameplay), physics runs on a fixed 1/60 s timestep, and autoplay steers
+   from the same wire function, so every run plays identically. */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 720, H = 960;
+
+// ---- deterministic helpers (visuals only) ----
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261202); // fixed seed: same starfield every run
+const stars = [];
+for (let i = 0; i < 130; i++) stars.push({ x: rng() * W, y: rng() * 4200, r: rng() * 1.8 + .4, tw: rng() * 6.28 });
+
+// ---- the wire: a pure function of height (y measured from the top of the track) ----
+const TRACK = 4200;              // total wire length in px
+const CX = W / 2;
+function wireX(y) {
+  return CX + 150 * Math.sin(y * 0.0016) + 90 * Math.sin(y * 0.0037 + 1.7) + 24 * Math.sin(y * 0.0091 + 4.2);
+}
+
+// ---- game state ----
+const DT = 1 / 60;
+const state = {
+  mode: 'title',        // title | playing | win | lose
+  ringY: TRACK - 120,   // height along the track (decreases as you climb)
+  ringX: 0, ringVX: 0,
+  climb: 150,           // px per second upward
+  lives: 3, score: 0,
+  timeLeft: 60, elapsed: 0,
+  offTime: 0, invuln: 0, flash: 0,
+  sparks: [], trail: [],
+};
+state.ringX = wireX(state.ringY);
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get('autoplay') === '1';
+window.__gameState = state; // playtest + capture poll this
+
+const keys = {};
+addEventListener('keydown', (e) => {
+  keys[e.key] = true;
+  if (e.key === 'Enter' && (state.mode === 'title' || state.mode === 'win' || state.mode === 'lose')) start();
+  if (e.key === 'r' || e.key === 'R') { if (state.mode === 'win' || state.mode === 'lose') start(); }
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)) e.preventDefault();
+});
+addEventListener('keyup', (e) => { keys[e.key] = false; });
+
+function start() {
+  state.mode = 'playing';
+  state.ringY = TRACK - 120;
+  state.ringX = wireX(state.ringY); state.ringVX = 0;
+  state.lives = 3; state.score = 0; state.timeLeft = 60; state.elapsed = 0;
+  state.offTime = 0; state.invuln = 0; state.flash = 0; state.sparks = []; state.trail = [];
+}
+function loseLife() {
+  state.lives--; state.flash = 0.5; state.invuln = 1.6; state.offTime = 0;
+  burst(state.ringX, viewY(state.ringY), '#ff2d78', 26);
+  state.ringX = wireX(state.ringY); state.ringVX = 0;
+  if (state.lives <= 0) { state.mode = 'lose'; }
+}
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * 6.283 + state.elapsed;
+    const sp = 60 + (i % 5) * 42;
+    state.sparks.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.7, color });
+  }
+}
+// camera: ring sits at 62% down the screen
+function viewY(worldY) { return worldY - (state.ringY - H * 0.62); }
+function viewX(wx) { return wx; }
+
+function step() {
+  if (state.mode !== 'playing') return;
+  state.elapsed += DT;
+  state.timeLeft -= DT;
+  if (state.timeLeft <= 0) { state.timeLeft = 0; state.mode = 'lose'; return; }
+  // climb
+  state.ringY -= state.climb * DT;
+  const wx = wireX(state.ringY);
+  // steering: human keys, or autoplay velocity controller on the same wire function.
+  // The velocity controller asks for the wire's lateral speed and closes the gap
+  // with a bounded desired velocity, so tracking error stays ~20 px — well
+  // inside the 46 px tolerance. (A naive position-PD saturates: its velocity
+  // term dwarfs the position term and the ring drifts off-wire.)
+  let steer = 0;
+  if (AUTOPLAY) {
+    const desiredV = Math.max(-520, Math.min(520, (wx - state.ringX) * 6));
+    steer = Math.max(-1, Math.min(1, (desiredV - state.ringVX) / 900));
+  } else {
+    if (keys['ArrowLeft'] || keys['a'] || keys['A']) steer -= 1;
+    if (keys['ArrowRight'] || keys['d'] || keys['D']) steer += 1;
+  }
+  state.ringVX += steer * 2600 * DT;
+  state.ringVX *= Math.pow(0.12, DT); // damping
+  state.ringX += state.ringVX * DT;
+  state.ringX = Math.max(40, Math.min(W - 40, state.ringX));
+  // on-wire check (generous 46 px tolerance + 0.35 s grace)
+  const off = Math.abs(state.ringX - wx);
+  if (state.invuln > 0) { state.invuln -= DT; state.offTime = 0; }
+  else if (off > 46) {
+    state.offTime += DT;
+    if (state.offTime > 0.35) loseLife();
+  } else state.offTime = 0;
+  // trail + score (score = distance climbed, 1 pt per 10 px)
+  state.trail.push({ x: state.ringX, y: viewY(state.ringY) });
+  if (state.trail.length > 26) state.trail.shift();
+  state.score = Math.round((TRACK - state.ringY) / 10);
+  // sparks
+  for (const s of state.sparks) { s.x += s.vx * DT; s.y += s.vy * DT; s.vy += 60 * DT; s.life -= DT; }
+  state.sparks = state.sparks.filter((s) => s.life > 0);
+  if (state.flash > 0) state.flash -= DT;
+  // win: reached the portal at the top of the track
+  if (state.ringY <= 90) {
+    state.mode = 'win';
+    state.score += Math.round(state.timeLeft) * 10 + state.lives * 50;
+    burst(state.ringX, viewY(90), '#00e5ff', 40);
+    burst(state.ringX, viewY(90), '#ff2d78', 40);
+  }
+}
+
+function drawWire() {
+  const yTop = state.ringY - H * 0.62 - 40, yBot = state.ringY + H * 0.38 + 40;
+  // glow pass
+  ctx.save();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const [width, alpha, color] of [[16, .18, '#ff2d78'], [7, .55, '#b537f2'], [3, 1, '#00e5ff']]) {
+    ctx.beginPath();
+    for (let y = Math.max(0, yTop); y <= Math.min(TRACK, yBot); y += 8) {
+      const x = wireX(y), vy = viewY(y);
+      if (y === Math.max(0, yTop)) ctx.moveTo(x, vy); else ctx.lineTo(x, vy);
+    }
+    ctx.strokeStyle = color; ctx.globalAlpha = alpha; ctx.lineWidth = width;
+    ctx.shadowColor = color; ctx.shadowBlur = 18;
+    ctx.stroke();
+  }
+  ctx.restore();
+  // portal at the top
+  const py = viewY(60);
+  if (py > -80 && py < H + 80) {
+    ctx.save();
+    ctx.translate(wireX(60), py);
+    const pulse = 1 + 0.08 * Math.sin(state.elapsed * 5);
+    for (const [r, color, a] of [[74, '#00e5ff', .9], [56, '#ff2d78', .8], [38, '#ffffff', .9]]) {
+      ctx.beginPath(); ctx.arc(0, 0, r * pulse, state.elapsed * 1.5, state.elapsed * 1.5 + 5.1);
+      ctx.strokeStyle = color; ctx.globalAlpha = a; ctx.lineWidth = 7;
+      ctx.shadowColor = color; ctx.shadowBlur = 24; ctx.stroke();
+    }
+    ctx.globalAlpha = 1; ctx.fillStyle = '#eafcff'; ctx.font = 'bold 26px "Segoe UI", sans-serif';
+    ctx.textAlign = 'center'; ctx.fillText('PORTAL', 0, 9);
+    ctx.restore();
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  // background: deep violet + deterministic starfield
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#12082e'); g.addColorStop(0.55, '#0a0618'); g.addColorStop(1, '#160a2e');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  for (const s of stars) {
+    const y = (((s.y - state.ringY * 0.4) % H) + H) % H;
+    ctx.globalAlpha = 0.35 + 0.3 * Math.sin(state.elapsed * 2 + s.tw);
+    ctx.fillStyle = '#bfe9ff'; ctx.beginPath(); ctx.arc(s.x, y, s.r, 0, 6.283); ctx.fill();
+  }
+  ctx.restore();
+  // faint height gridlines every 500 px of track
+  ctx.save(); ctx.strokeStyle = 'rgba(140,120,255,.10)'; ctx.lineWidth = 1;
+  for (let gy = 0; gy <= TRACK; gy += 500) {
+    const vy = viewY(gy); if (vy < -5 || vy > H + 5) continue;
+    ctx.beginPath(); ctx.moveTo(0, vy); ctx.lineTo(W, vy); ctx.stroke();
+  }
+  ctx.restore();
+  if (state.mode === 'title') {
+    // attract-mode backdrop: the wire + ring visible behind the title panel
+    state.elapsed += 0; // (elapsed advances in step() only while playing; keep static)
+    drawWire();
+    ctx.save();
+    ctx.translate(state.ringX, viewY(state.ringY));
+    ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 30;
+    ctx.strokeStyle = '#eafcff'; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.arc(0, 0, 26, 0, 6.283); ctx.stroke();
+    ctx.shadowColor = '#ff2d78'; ctx.shadowBlur = 22;
+    ctx.strokeStyle = '#ff2d78'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.283); ctx.stroke();
+    ctx.fillStyle = '#00e5ff'; ctx.beginPath(); ctx.arc(0, 0, 6, 0, 6.283); ctx.fill();
+    ctx.restore();
+  }
+  if (state.mode !== 'title') {
+    drawWire();
+    // trail
+    ctx.save();
+    for (let i = 0; i < state.trail.length; i++) {
+      const t = state.trail[i];
+      ctx.globalAlpha = (i / state.trail.length) * 0.5;
+      ctx.fillStyle = '#00e5ff'; ctx.beginPath(); ctx.arc(t.x, t.y, 10 + i * 0.12, 0, 6.283); ctx.fill();
+    }
+    ctx.restore();
+    // sparks
+    for (const s of state.sparks) {
+      ctx.globalAlpha = Math.max(0, s.life / 0.7);
+      ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(s.x, s.y, 4, 0, 6.283); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // the ring (blinks while invulnerable)
+    if (!(state.invuln > 0 && Math.floor(state.elapsed * 12) % 2 === 0)) {
+      const ry = viewY(state.ringY);
+      ctx.save();
+      ctx.translate(state.ringX, ry);
+      ctx.shadowColor = '#00e5ff'; ctx.shadowBlur = 30;
+      ctx.strokeStyle = '#eafcff'; ctx.lineWidth = 7;
+      ctx.beginPath(); ctx.arc(0, 0, 26, 0, 6.283); ctx.stroke();
+      ctx.shadowColor = '#ff2d78'; ctx.shadowBlur = 22;
+      ctx.strokeStyle = '#ff2d78'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, 0, 17, 0, 6.283); ctx.stroke();
+      ctx.fillStyle = '#00e5ff'; ctx.beginPath(); ctx.arc(0, 0, 6, 0, 6.283); ctx.fill();
+      ctx.restore();
+    }
+  }
+  drawHUD();
+  if (state.mode === 'title') drawTitle();
+  if (state.mode === 'win') drawEnd(true);
+  if (state.mode === 'lose') drawEnd(false);
+  if (state.flash > 0) { ctx.fillStyle = `rgba(255,45,120,${state.flash * 0.5})`; ctx.fillRect(0, 0, W, H); }
+}
+
+function drawHUD() {
+  const pct = Math.max(0, Math.min(100, Math.round((TRACK - state.ringY) / (TRACK - 90) * 100)));
+  ctx.save();
+  // top bar
+  ctx.fillStyle = 'rgba(10,6,24,.72)'; ctx.fillRect(0, 0, W, 86);
+  ctx.fillStyle = '#00e5ff'; ctx.font = 'bold 30px "Segoe UI", sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('NEON WIRE', 22, 38);
+  ctx.fillStyle = '#c9b8ff'; ctx.font = '22px "Segoe UI", sans-serif';
+  ctx.fillText(`HEIGHT ${pct}%`, 22, 70);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = state.timeLeft < 10 ? '#ff5d7a' : '#eafcff';
+  ctx.font = 'bold 34px "Segoe UI", sans-serif';
+  ctx.fillText(`${Math.ceil(state.timeLeft)}s`, W - 22, 40);
+  ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 24px "Segoe UI", sans-serif';
+  ctx.fillText(`SCORE ${state.score}`, W - 22, 70);
+  // progress rail (right edge)
+  ctx.fillStyle = 'rgba(255,255,255,.14)'; ctx.fillRect(W - 16, 110, 8, H - 220);
+  ctx.fillStyle = '#00e5ff';
+  const ph = (H - 220) * pct / 100;
+  ctx.fillRect(W - 16, 110 + (H - 220) - ph, 8, ph);
+  // lives (small rings, top-left under the title)
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath(); ctx.arc(34 + i * 34, 108, 10, 0, 6.283);
+    ctx.strokeStyle = i < state.lives ? '#ff2d78' : 'rgba(255,255,255,.18)';
+    ctx.lineWidth = 4; ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function panel(title, lines, accent) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.82)';
+  ctx.strokeStyle = accent; ctx.lineWidth = 3; ctx.shadowColor = accent; ctx.shadowBlur = 24;
+  const pw = 560, ph = 300, px = (W - pw) / 2, py = (H - ph) / 2 - 40;
+  ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 22); ctx.fill(); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = accent; ctx.font = 'bold 54px "Segoe UI", sans-serif';
+  ctx.fillText(title, W / 2, py + 78);
+  ctx.fillStyle = '#eafcff'; ctx.font = '26px "Segoe UI", sans-serif';
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, py + 140 + i * 42));
+  ctx.restore();
+}
+function drawTitle() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.55)'; ctx.fillRect(0, 0, W, H);
+  // mini wire preview behind the panel
+  ctx.restore();
+  panel('NEON WIRE', ['Ride the light. Stay on the wire.', '← → steer  ·  3 lives  ·  60 seconds', 'Reach the portal at the top!'], '#00e5ff');
+  ctx.save(); ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffc53d'; ctx.font = 'bold 30px "Segoe UI", sans-serif';
+  const blink = Math.floor(state.elapsed * 2) % 2 === 0;
+  if (blink) ctx.fillText('PRESS ENTER TO START', W / 2, H / 2 + 190);
+  ctx.restore();
+}
+function drawEnd(won) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(8,4,20,.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+  if (won) panel('⚡ LEVEL CLEAR!', [`You rode the wire to the portal!`, `Score ${state.score}  ·  ${Math.ceil(state.timeLeft)}s to spare`, 'Press R to ride again'], '#00e5ff');
+  else {
+    const why = state.timeLeft <= 0 ? 'Time ran out.' : 'The wire let go — 3 lives lost.';
+    panel('WIRE LOST', [why, `Height reached ${Math.max(0, Math.round((TRACK - state.ringY) / (TRACK - 90) * 100))}%`, 'Press R to try again'], '#ff2d78');
+  }
+}
+
+// fixed-timestep loop (deterministic autoplay regardless of frame rate)
+let acc = 0, last = performance.now();
+function frame(now) {
+  acc += Math.min(0.1, (now - last) / 1000); last = now;
+  while (acc >= DT) { if (state.mode === 'title') state.elapsed += DT; step(); acc -= DT; }
+  draw();
+  requestAnimationFrame(frame);
+}
+if (AUTOPLAY) { start(); state.elapsed = 0; }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
